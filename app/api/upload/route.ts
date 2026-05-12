@@ -17,12 +17,19 @@ export async function POST(req: NextRequest) {
     const form = await req.formData();
     const file = form.get("file");
 
-    if (!file || !(file instanceof File)) {
+    // Duck-type instead of `instanceof File`: the `File` global only exists in
+    // Node 20+, so on Node 18 referencing it throws ReferenceError. A Blob from
+    // formData() has arrayBuffer(); an uploaded file also carries a name.
+    if (
+      !file ||
+      typeof file === "string" ||
+      typeof (file as Blob).arrayBuffer !== "function"
+    ) {
       return NextResponse.json({ error: "No file provided" }, { status: 400 });
     }
 
     const documentId = uuid();
-    const documentName = file.name;
+    const documentName = (file as File).name ?? "upload";
     const isPdf = documentName.toLowerCase().endsWith(".pdf");
     const isTxt = documentName.toLowerCase().endsWith(".txt");
 

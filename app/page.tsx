@@ -2,13 +2,29 @@
 
 import { useState, useRef, useEffect, FormEvent } from "react";
 
+type RetrievalPass = {
+  query: string;
+  action: "CORRECT" | "AMBIGUOUS" | "INCORRECT";
+  retrieved: number;
+  scores: number[];
+  kept: number;
+};
+
+type Verdict = {
+  faithfulness: number;
+  relevance: number;
+  completeness: number;
+  hallucinated: boolean;
+  feedback: string;
+};
+
 type CragTrace = {
-  initialRetrieved: number;
-  initialKept: number;
+  passes: RetrievalPass[];
   rewrittenQuery: string | null;
-  retryRetrieved: number | null;
-  retryKept: number | null;
-  finalQuery: string;
+  refinedFrom: number | null;
+  refinedTo: number | null;
+  judge: Verdict | null;
+  regenerated: boolean;
 };
 
 type Message = {
@@ -177,35 +193,95 @@ export default function Home() {
     if (!doc || !input.trim() || thinking) return;
 
     const userMsg: Message = { role: "user", content: input.trim() };
-    setMessages((prev) => [...prev, userMsg]);
+    // Append the user message and an empty assistant placeholder we stream into.
+    setMessages((prev) => [...prev, userMsg, { role: "assistant", content: "" }]);
+    const query = userMsg.content;
     setInput("");
     setThinking(true);
+
+    // Update the last (assistant) message in place as tokens stream in.
+    const patchLast = (patch: Partial<Message>) =>
+      setMessages((prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        next[next.length - 1] = { ...last, ...patch };
+        return next;
+      });
 
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: userMsg.content, documentId: doc.documentId }),
+        body: JSON.stringify({ query, documentId: doc.documentId }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Chat failed");
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: data.answer,
-          sources: data.sources,
-          trace: data.trace,
-        },
-      ]);
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Chat failed");
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let original = ""; // first-pass answer
+      let corrected = ""; // judge-corrected answer (if any)
+      let revising = false;
+
+      const handleEvent = (event: string, data: any) => {
+        switch (event) {
+          case "token":
+            original += data.text;
+            patchLast({ content: original });
+            setThinking(false);
+            break;
+          case "revise":
+            // Judge rejected the first answer; a correction is streaming in.
+            revising = true;
+            corrected = "";
+            break;
+          case "revise-token":
+            corrected += data.text;
+            patchLast({ content: corrected });
+            break;
+          case "revise-accept":
+            patchLast({ content: corrected });
+            break;
+          case "revise-reject":
+            patchLast({ content: original }); // correction was worse; revert
+            break;
+          case "meta":
+            patchLast({ sources: data.sources, trace: data.trace });
+            break;
+          case "error":
+            throw new Error(data.error || "Chat failed");
+        }
+        void revising;
+      };
+
+      // Parse the SSE stream: events are separated by a blank line, with
+      // "event:" and "data:" lines inside each block.
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let sep: number;
+        while ((sep = buffer.indexOf("\n\n")) !== -1) {
+          const block = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 2);
+
+          let event = "message";
+          let dataLine = "";
+          for (const line of block.split("\n")) {
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+          }
+          if (dataLine) handleEvent(event, JSON.parse(dataLine));
+        }
+      }
     } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: `Error: ${err instanceof Error ? err.message : "unknown"}`,
-        },
-      ]);
+      patchLast({
+        content: `Error: ${err instanceof Error ? err.message : "unknown"}`,
+      });
     } finally {
       setThinking(false);
     }
@@ -233,7 +309,7 @@ export default function Home() {
               <h1 className="text-sm font-semibold tracking-tight text-zinc-100">
                 NotebookLM RAG
               </h1>
-              <p className="text-xs text-zinc-500">Corrective RAG · Gemini · Qdrant</p>
+              <p className="text-xs text-zinc-500">Corrective RAG · Groq · Qdrant</p>
             </div>
           </div>
           {doc && (
@@ -350,21 +426,6 @@ export default function Home() {
                 <MessageBubble key={i} message={m} />
               ))}
 
-              {thinking && (
-                <div className="flex items-start gap-3">
-                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-500/10 ring-1 ring-emerald-500/30">
-                    <SparkIcon className="h-3.5 w-3.5 text-emerald-400" />
-                  </div>
-                  <div className="rounded-2xl rounded-tl-sm border border-zinc-800 bg-zinc-900/60 px-4 py-3">
-                    <span className="flex gap-1.5">
-                      <span className="dot h-1.5 w-1.5 rounded-full bg-zinc-400" />
-                      <span className="dot h-1.5 w-1.5 rounded-full bg-zinc-400" />
-                      <span className="dot h-1.5 w-1.5 rounded-full bg-zinc-400" />
-                    </span>
-                  </div>
-                </div>
-              )}
-
               <div ref={scrollAnchorRef} />
             </div>
 
@@ -393,8 +454,8 @@ export default function Home() {
 
       <footer className="border-t border-zinc-800/60 px-6 py-4">
         <p className="mx-auto max-w-3xl text-center text-xs text-zinc-600">
-          Corrective RAG · RecursiveCharacterTextSplitter (1000/200) · gemini-embedding-001 ·
-          Qdrant · gemini-2.5-flash
+          Corrective RAG + LLM-as-judge · RecursiveCharacterTextSplitter (1000/200) ·
+          gemini-embedding-001 · Qdrant · Groq llama-3.3-70b
         </p>
       </footer>
     </div>
@@ -439,9 +500,18 @@ function MessageBubble({ message }: { message: Message }) {
       </div>
       <div className="min-w-0 flex-1 space-y-2">
         <div className="rounded-2xl rounded-tl-sm border border-zinc-800 bg-zinc-900/60 px-4 py-3">
-          <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-100">
-            {message.content}
-          </div>
+          {message.content ? (
+            <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-100">
+              {message.content}
+            </div>
+          ) : (
+            // Empty assistant message = still retrieving / waiting for first token.
+            <span className="flex gap-1.5">
+              <span className="dot h-1.5 w-1.5 rounded-full bg-zinc-400" />
+              <span className="dot h-1.5 w-1.5 rounded-full bg-zinc-400" />
+              <span className="dot h-1.5 w-1.5 rounded-full bg-zinc-400" />
+            </span>
+          )}
         </div>
 
         {message.trace && <TraceCard trace={message.trace} />}
@@ -453,41 +523,101 @@ function MessageBubble({ message }: { message: Message }) {
   );
 }
 
+const ACTION_TONE: Record<RetrievalPass["action"], "success" | "warn" | "default"> = {
+  CORRECT: "success",
+  AMBIGUOUS: "warn",
+  INCORRECT: "default",
+};
+
+function scoreColor(s: number) {
+  if (s >= 0.7) return "text-emerald-400";
+  if (s > 0.3) return "text-amber-400";
+  return "text-zinc-500";
+}
+
 function TraceCard({ trace }: { trace: CragTrace }) {
   const rewrote = trace.rewrittenQuery != null;
+  const judge = trace.judge;
+  // Headline badge: judge verdict if we have one, else the final retrieval action.
+  const finalPass = trace.passes[trace.passes.length - 1];
   return (
     <details className="group rounded-lg border border-zinc-800/80 bg-zinc-900/40 text-xs">
       <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-zinc-400 hover:text-zinc-200">
-        <span className="flex items-center gap-2">
+        <span className="flex flex-wrap items-center gap-2">
           <SparkIcon className="h-3 w-3" />
           <span className="font-medium">CRAG trace</span>
-          {rewrote ? (
-            <Badge tone="warn">rewrote query</Badge>
-          ) : (
-            <Badge tone="success">
-              kept {trace.initialKept}/{trace.initialRetrieved}
+          {finalPass && (
+            <Badge tone={ACTION_TONE[finalPass.action]}>{finalPass.action.toLowerCase()}</Badge>
+          )}
+          {rewrote && <Badge tone="warn">rewrote query</Badge>}
+          {judge && (
+            <Badge tone={judge.hallucinated ? "warn" : "success"}>
+              faithful {Math.round(judge.faithfulness * 100)}%
             </Badge>
           )}
         </span>
-        <ChevronDownIcon className="h-3.5 w-3.5 transition-transform group-open:rotate-180" />
+        <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 transition-transform group-open:rotate-180" />
       </summary>
-      <div className="space-y-1.5 border-t border-zinc-800/80 px-3 py-2 font-mono text-zinc-400">
-        <div>
-          retrieved <span className="text-zinc-200">{trace.initialRetrieved}</span> · graded
-          relevant <span className="text-emerald-400">{trace.initialKept}</span>
-        </div>
-        {rewrote && (
-          <>
-            <div className="text-amber-400">↻ no relevant chunks — rewrote query</div>
-            <div className="break-words text-zinc-300">
-              → &quot;{trace.rewrittenQuery}&quot;
+      <div className="space-y-2.5 border-t border-zinc-800/80 px-3 py-2.5 font-mono text-zinc-400">
+        {/* Retrieval + evaluation passes */}
+        {trace.passes.map((p, i) => (
+          <div key={i} className="space-y-1">
+            <div className="flex items-center gap-1.5">
+              <span className="text-zinc-500">{i === 0 ? "retrieve" : "↻ retry"}</span>
+              <span className={ACTION_TONE[p.action] === "success" ? "text-emerald-400" : ACTION_TONE[p.action] === "warn" ? "text-amber-400" : "text-zinc-400"}>
+                {p.action}
+              </span>
+              <span className="text-zinc-600">·</span>
+              <span>
+                got <span className="text-zinc-200">{p.retrieved}</span>, kept{" "}
+                <span className="text-emerald-400">{p.kept}</span>
+              </span>
             </div>
-            <div>
-              retry: retrieved{" "}
-              <span className="text-zinc-200">{trace.retryRetrieved}</span> · graded relevant{" "}
-              <span className="text-emerald-400">{trace.retryKept}</span>
+            {i > 0 && (
+              <div className="break-words text-zinc-300">→ &quot;{p.query}&quot;</div>
+            )}
+            {p.scores.length > 0 && (
+              <div className="flex flex-wrap gap-1">
+                {p.scores.map((s, j) => (
+                  <span key={j} className={`rounded bg-zinc-950/60 px-1.5 py-0.5 ${scoreColor(s)}`}>
+                    {s.toFixed(2)}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+
+        {/* Knowledge refinement */}
+        {trace.refinedFrom != null && (
+          <div className="border-t border-zinc-800/60 pt-2">
+            refine: <span className="text-zinc-200">{trace.refinedFrom}</span> chunks →{" "}
+            <span className="text-emerald-400">{trace.refinedTo}</span> knowledge strips
+          </div>
+        )}
+
+        {/* LLM-as-judge verdict */}
+        {judge && (
+          <div className="space-y-1 border-t border-zinc-800/60 pt-2">
+            <div className="text-zinc-500">llm-as-judge</div>
+            <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+              <span>
+                faithful <span className={scoreColor(judge.faithfulness)}>{judge.faithfulness.toFixed(2)}</span>
+              </span>
+              <span>
+                relevant <span className={scoreColor(judge.relevance)}>{judge.relevance.toFixed(2)}</span>
+              </span>
+              <span>
+                complete <span className={scoreColor(judge.completeness)}>{judge.completeness.toFixed(2)}</span>
+              </span>
             </div>
-          </>
+            {trace.regenerated && (
+              <div className="text-amber-400">↻ answer regenerated after judge feedback</div>
+            )}
+            {judge.feedback && judge.feedback !== "ok" && (
+              <div className="break-words text-zinc-300">“{judge.feedback}”</div>
+            )}
+          </div>
         )}
       </div>
     </details>

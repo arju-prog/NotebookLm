@@ -7,8 +7,9 @@ Built for Assignment 03 — Google NotebookLM RAG. Runs entirely on free tiers.
 ## Stack
 
 - **Next.js 14** (App Router) — single deployable for UI + API routes
-- **LangChain.js** — `PDFLoader`, `RecursiveCharacterTextSplitter`, Google embeddings/chat wrappers
-- **Google AI Studio (Gemini)** — `gemini-embedding-001` for embeddings (free), `gemini-2.5-flash` for generation (free tier)
+- **LangChain.js** — `PDFLoader`, `RecursiveCharacterTextSplitter`, Google embeddings + Groq chat wrappers
+- **Groq** — `llama-3.3-70b-versatile` for all LLM calls (retrieval evaluator, query rewriter, judge, generation). Fast inference with a generous free-tier rate limit.
+- **Google AI Studio (Gemini)** — `gemini-embedding-001` for embeddings only (free)
 - **Qdrant Cloud** — vector database (free 1 GB cluster)
 
 No credit card required for any of these.
@@ -34,55 +35,81 @@ collection "notebooklm" in Qdrant Cloud
    ▼  similaritySearch(query, k=6, filter=documentId)
 6 candidate chunks
    │
-   ▼  gemini-2.5-flash batch relevance grader → [true, false, true, ...]
-   ▼  drop chunks graded irrelevant
+   ▼  Groq llama-3.3-70b retrieval evaluator → per-chunk score [0.9, 0.1, 0.55, ...]
+   ▼  decide action from top score: CORRECT (≥0.7) / AMBIGUOUS / INCORRECT (≤0.3)
+   ▼  keep chunks scoring > 0.3
    │
    ├── ≥1 chunk kept ───────────────────────────────────────────────┐
    │                                                                 │
-   └── 0 chunks kept                                                 │
+   └── 0 chunks kept (INCORRECT)                                     │
         │                                                            │
-        ▼  gemini-2.5-flash query rewriter                           │
+        ▼  Groq llama-3.3-70b query rewriter                           │
         rewritten query (synonyms / broader phrasing)                │
         │                                                            │
-        ▼  similaritySearch + grade again                            │
+        ▼  similaritySearch + score again                            │
         │                                                            │
         ├── still 0 ──→ return "I couldn't find that"                │
         │                                                            │
         └── ≥1 kept ──────────────────────────────────────────────────┘
                                                                      │
                                                                      ▼
-                                              kept chunks → context block
+                          knowledge refinement (decompose-recompose):
+                          strip each chunk to its relevant sentences
                                                                      │
-                                                  gemini-2.5-flash with
+                                                                     ▼
+                                              knowledge strips → context block
+                                                                     │
+                                                  Groq llama-3.3-70b with
                                                   strict system prompt
                                                                      │
                                                                      ▼
+                                                       candidate answer
+                                                                     │
+                          ▼  LLM-as-judge: faithfulness / relevance / completeness
+                          ├── faithful ──→ return answer
+                          └── not grounded / hallucinated
+                                  ▼  regenerate once with judge feedback, re-judge,
+                                     keep the more faithful attempt
+                                                                     │
+                                                                     ▼
                                               grounded answer + source chunks
-                                                + CRAG trace shown in UI
+                                                + full CRAG/judge trace shown in UI
 ```
 
 ### Corrective RAG (CRAG)
 
-Based on [Yan et al., 2024](https://arxiv.org/abs/2401.15884), adapted for a closed-corpus NotebookLM:
+Based on [Yan et al., 2024](https://arxiv.org/abs/2401.15884), adapted for a closed-corpus NotebookLM. Unlike a naive binary grader, this follows the paper more closely with a **scoring retrieval evaluator**, **three-way action decision**, and **knowledge refinement**:
 
-1. **Retrieve** `k=6` candidates (more than we'll use, so the grader has room to filter).
-2. **Grade** every chunk with `gemini-2.5-flash` in a single batched call → array of booleans.
-3. **Filter** down to graded-relevant chunks.
-4. **Corrective loop**: if zero chunks were relevant, ask the model to rewrite the question (synonyms / different phrasing / broader formulation), retrieve again, re-grade. One retry max.
-5. **Refuse** if both passes still produce no relevant chunks — never hallucinate.
-6. **Generate** the answer from only the kept chunks, with a strict system prompt forbidding outside knowledge.
+1. **Retrieve** `k=6` candidates (more than we'll use, so the evaluator has room to filter).
+2. **Evaluate** every chunk with a Groq `llama-3.3-70b-versatile` retrieval evaluator that emits a calibrated relevance score in `[0,1]` (not just true/false).
+3. **Decide an action** from the top score, as in the paper:
+   - `CORRECT` (top ≥ 0.7) — confidently relevant chunks exist.
+   - `AMBIGUOUS` (in between) — weakly relevant; keep what clears the noise floor.
+   - `INCORRECT` (top ≤ 0.3) — nothing relevant; trigger the corrective action.
+4. **Filter** to chunks scoring above the `0.3` noise floor.
+5. **Corrective action**: on `INCORRECT`, rewrite the question (synonyms / broader phrasing), retrieve again, re-score. One retry max. (The paper does web search here; we're a closed corpus, so the corrective action is query rewriting and the terminal fallback is an explicit refusal.)
+6. **Knowledge refinement** (decompose-then-recompose): each kept chunk is reduced to only the sentences relevant to the question — "knowledge strips" — so noise inside long chunks doesn't reach the generator.
+7. **Generate** the answer from only the refined strips, with a strict system prompt forbidding outside knowledge.
 
-The original CRAG paper falls back to web search on bad retrieval. We can't do that here because the assignment requires answers to come from the uploaded document only — so the corrective action is query rewriting, and the terminal fallback is an explicit refusal.
+### LLM-as-judge (generation correction)
 
-The trace (`initialRetrieved`, `initialKept`, `rewrittenQuery`, `retryKept`) is returned in the API response and rendered under each answer in the UI for transparency.
+CRAG corrects *retrieval*. To also correct *generation*, every answer is graded by a separate LLM-as-judge ([lib/judge.ts](lib/judge.ts)) before it's returned:
 
-Implemented in [lib/crag.ts](lib/crag.ts) and orchestrated in [app/api/chat/route.ts](app/api/chat/route.ts).
+- **faithfulness** — fraction of the answer's claims actually supported by the context (the anti-hallucination axis we gate on).
+- **relevance** — does the answer address the question?
+- **completeness** — does it use the relevant facts available in the context?
+
+If the answer is flagged as hallucinated or scores below the faithfulness bar (`0.7`), it's **regenerated once** with the judge's feedback folded into a stricter prompt, re-judged, and the more faithful of the two attempts is kept. Using an independent judge call (rather than asking the generator to self-grade) keeps the evaluation independent of the thing being evaluated.
+
+The full trace — per-pass scores, the chosen action, query rewrites, refinement counts, and the judge's verdict — is returned in the API response and rendered under each answer in the UI for transparency.
+
+Implemented in [lib/crag.ts](lib/crag.ts) (retrieval evaluator, refinement, rewriter) and [lib/judge.ts](lib/judge.ts) (answer judge), orchestrated in [app/api/chat/route.ts](app/api/chat/route.ts).
 
 ### Chunking strategy
 
 `RecursiveCharacterTextSplitter` with `chunkSize=1000` chars (~250 tokens) and `chunkOverlap=200`.
 
-The splitter tries paragraph breaks, then lines, then sentences, then words — so chunks rarely break mid-sentence. The 200-char overlap means facts that straddle a chunk boundary are retrievable from either side. 1000 chars is small enough that 4 retrieved chunks fit comfortably in `gemini-2.5-flash`'s context, and large enough to keep surrounding sentences for context.
+The splitter tries paragraph breaks, then lines, then sentences, then words — so chunks rarely break mid-sentence. The 200-char overlap means facts that straddle a chunk boundary are retrievable from either side. 1000 chars is small enough that 4 retrieved chunks fit comfortably in the LLM context window, and large enough to keep surrounding sentences for context.
 
 Implemented in [lib/chunking.ts](lib/chunking.ts).
 
@@ -102,7 +129,7 @@ npm install
 
 # 2. Configure
 cp .env.example .env.local
-# fill in GOOGLE_API_KEY, QDRANT_URL, QDRANT_API_KEY
+# fill in GROQ_API_KEY, GOOGLE_API_KEY, QDRANT_URL, QDRANT_API_KEY
 
 # 3. Run
 npm run dev
@@ -110,7 +137,8 @@ npm run dev
 ```
 
 You'll need:
-- A **Google AI Studio API key** — free, no card. Get one at https://aistudio.google.com/apikey.
+- A **Groq API key** — free. Get one at https://console.groq.com/keys. Used for all LLM calls.
+- A **Google AI Studio API key** — free, no card. Get one at https://aistudio.google.com/apikey. Used only for embeddings.
 - A **Qdrant Cloud** cluster (free tier). Create one at https://cloud.qdrant.io — copy the cluster URL (include `:6333`) and an API key. The collection is auto-created on first upload.
 
 ## Deploy to Vercel
@@ -118,6 +146,7 @@ You'll need:
 1. Push this repo to GitHub.
 2. Import it on [vercel.com/new](https://vercel.com/new).
 3. Add these env vars in **Project Settings → Environment Variables**:
+   - `GROQ_API_KEY`
    - `GOOGLE_API_KEY`
    - `QDRANT_URL`
    - `QDRANT_API_KEY`
@@ -137,9 +166,10 @@ app/
   globals.css
   api/
     upload/route.ts     # POST: parse → chunk → embed → index
-    chat/route.ts       # POST: retrieve → generate
+    chat/route.ts       # POST: retrieve → evaluate → refine → generate → judge
 lib/
   chunking.ts           # RecursiveCharacterTextSplitter wrapper
-  vectorStore.ts        # Qdrant + Gemini embeddings helpers + payload index
-  crag.ts               # batched relevance grader + query rewriter
+  vectorStore.ts        # Qdrant + Google embeddings helpers + payload index
+  crag.ts               # retrieval evaluator (scoring) + knowledge refinement + query rewriter
+  judge.ts              # LLM-as-judge over the generated answer (faithfulness/relevance/completeness)
 ```

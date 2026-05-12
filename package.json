@@ -12,6 +12,7 @@
     "@langchain/community": "^0.3.0",
     "@langchain/core": "^0.3.0",
     "@langchain/google-genai": "^0.1.12",
+    "@langchain/groq": "^0.2.4",
     "@langchain/qdrant": "^0.1.0",
     "@langchain/textsplitters": "^0.1.0",
     "langchain": "^0.3.0",
